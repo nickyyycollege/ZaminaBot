@@ -277,41 +277,55 @@ def select_rows(dates, entries, target):
     return rows, warning
 
 
+PAIR_TIMES = {"1": "08:30–09:50", "2": "10:00–11:20", "3": "11:30–12:50", "4": "13:00–14:20"}
+PAIR_ICONS = {"1": "1️⃣", "2": "2️⃣", "3": "3️⃣", "4": "4️⃣"}
+
+
 def build_day_lines(target, rows):
-    """Permanent schedule for the day with the changes merged in."""
-    base = {k: list(v) for k, v in SCHEDULE.get(target.weekday(), {}).items()}
+    """Permanent schedule for the day with the changes merged in (readable layout)."""
+    orig = {k: list(v) for k, v in SCHEDULE.get(target.weekday(), {}).items()}
+    base = {k: list(v) for k, v in orig.items()}
     changed, extra = set(), []
     for _section, group, lesson, subject in rows:
         key = lesson.strip()
-        if key not in {"1", "2", "3", "4"}:
+        if key not in PAIR_TIMES:
             extra.append(f"• {html.escape(group)}, пара {html.escape(lesson)}: {html.escape(subject)}")
             continue
+        orig.setdefault(key, [None, None])
         cur = base.setdefault(key, [None, None])
         for s in target_subs(group):
             cur[s - 1] = subject
             changed.add((key, s))
 
-    def fmt(key, s, text):
-        return html.escape(text) + ("*" if (key, s) in changed else "")
+    def show(key, s):
+        new = base[key][s - 1]
+        if (key, s) in changed:
+            old = orig[key][s - 1]
+            txt = "❌ <b>Скасовано</b>" if new == CANCELLED_TEXT else f"🔄 <b>{html.escape(new)}</b>"
+            if old and old != new:
+                txt += f"\n<i>було: {html.escape(old)}</i>"
+            return txt
+        return html.escape(new) if new else "<i>пари немає</i>"
 
     lines = []
     note = DAY_NOTES.get(target.weekday())
     for key in sorted(base):
-        a, b = base[key]
-        if a is None and b is None:
+        a_, b_ = base[key]
+        if a_ is None and b_ is None:
             continue
-        same_changed = ((key, 1) in changed) == ((key, 2) in changed)
-        if a == b and same_changed:
-            lines.append(f"{key}. {fmt(key, 1, a)}")
+        lines.append(f"{PAIR_ICONS[key]} <b>{PAIR_TIMES[key]}</b>")
+        same = (a_ == b_ and orig[key][0] == orig[key][1]
+                and ((key, 1) in changed) == ((key, 2) in changed))
+        if same:
+            lines.append(show(key, 1))
         else:
-            parts = []
-            if a is not None:
-                parts.append(f"{fmt(key, 1, a)} <i>({html.escape(GROUP_LABEL)}(1))</i>")
-            if b is not None:
-                parts.append(f"{fmt(key, 2, b)} <i>({html.escape(GROUP_LABEL)}(2))</i>")
-            lines.append(f"{key}. " + "; ".join(parts))
+            for s in (1, 2):
+                lines.append(f"▫️ <b>{html.escape(GROUP_LABEL)}({s})</b>: {show(key, s)}")
+        lines.append("")
         if note and note[0] == key:
-            lines.append(f"🔔 {html.escape(note[1])}")
+            lines += [f"🔔 {html.escape(note[1])}", ""]
+    while lines and lines[-1] == "":
+        lines.pop()
     if not lines:
         lines.append("Занять немає.")
     return lines, bool(changed), extra
@@ -363,13 +377,13 @@ def make_messages(target, rows, warning="", is_update=False):
         return split_message(lines)
 
     title = "Оновлений розклад" if is_update else "Розклад"
-    lines = [f"<b>{title} на завтра</b>", date_line, ""]
+    lines = [f"📅 <b>{title} на завтра</b>", f"<i>{date_line}</i>", ""]
     day_lines, has_changes, extra = build_day_lines(target, rows)
     lines += day_lines
     if extra:
         lines += ["", "<b>Інші зміни:</b>", *extra]
     if has_changes:
-        lines += ["", "* — заміна"]
+        lines += ["", "🔄 заміна · ❌ скасовано"]
     elif not extra:
         lines += ["", f"Замін для {html.escape(GROUP_LABEL)} немає."]
     if warning:
