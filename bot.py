@@ -27,6 +27,49 @@ CANCELLED_TEXT = os.getenv("CANCELLED_TEXT", "—")  # shown instead of a struck
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("schedule-bot")
 
+SATURDAY = 5  # on Saturday there is no permanent schedule: only changes are posted
+
+
+def both(t):
+    return (t, t)
+
+
+# {день тижня (0=пн): {номер пари: (21-КІ(1), 21-КІ(2))}}; None = пари в підгрупи немає
+SCHEDULE = {
+    0: {  # понеділок
+        "1": both("Основи програмування та алгоритмічних мов"),
+        "2": both("Архітектура комп'ютера"),
+        "3": ("Фізична культура", None),
+        "4": ("Математика", None),
+    },
+    1: {  # вівторок
+        "1": both("Інформаційні технології"),
+        "2": both("Економічна теорія"),
+        "3": both("Технології / Вступ до спеціальності"),
+        "4": both("Іноземна мова"),
+    },
+    2: {  # середа
+        "1": ("Історія: Україна і світ", None),
+        "2": both("Цивільний захист, БЖД, охорона праці"),
+        "3": both("Фізична культура"),
+    },
+    3: {  # четвер
+        "1": ("Історія: Україна і світ", "Історія і культура України"),
+        "2": both("Інформаційні технології"),
+        "3": both("Основи програмування та алгоритмічних мов"),
+        "4": ("Технології", None),
+    },
+    4: {  # пʼятниця
+        "1": both("Основи програмування та алгоритмічних мов"),
+        "2": both("Технології / Вступ до спеціальності"),
+        "3": both("Фізичні основи комп'ютерної електроніки"),
+        "4": ("Українська мова", None),
+    },
+}
+# Додаткові рядки між парами: {день: (після якої пари, текст)}
+DAY_NOTES = {2: ("3", "Виховна година 13:00–13:30")}
+WEEKDAYS = ["понеділок", "вівторок", "середа", "четвер", "пʼятниця", "субота", "неділя"]
+
 MONTHS = {
     "січня": 1, "лютого": 2, "березня": 3, "квітня": 4, "травня": 5, "червня": 6,
     "липня": 7, "серпня": 8, "вересня": 9, "жовтня": 10, "листопада": 11, "грудня": 12,
@@ -187,6 +230,16 @@ def is_my_group(value):
     return key == base or re.fullmatch(re.escape(base) + r"[12]", key) is not None
 
 
+def target_subs(group):
+    """Які підгрупи стосується заміна: [1], [2] або [1, 2]."""
+    suffix = group_key(group)[len(group_key(TARGET_GROUP)):]
+    if suffix == "1":
+        return [1]
+    if suffix == "2":
+        return [2]
+    return [1, 2]
+
+
 def select_rows(dates, entries, target):
     """Pick the target group's rows for the target date. Returns (rows, warning)."""
     mine = [e for e in entries if is_my_group(e[2])]
@@ -199,36 +252,105 @@ def select_rows(dates, entries, target):
     return rows, warning
 
 
-def make_messages(target, rows, warning="", is_update=False):
-    title = "Нові зміни до розкладу занять" if is_update else "Зміни до розкладу занять"
-    lines = [f"<b>{title}</b>", f"Дата: {target.strftime('%d.%m.%Y')} (завтра)", ""]
-    if rows:
-        current_section = None
-        for section, group, lesson, subject in rows:
-            if section and section != current_section:
-                if current_section is not None:
-                    lines.append("")
-                current_section = section
-                lines.append(f"<b>{html.escape(section)}</b>")
-            lines.append(f"• <b>{html.escape(group)}</b>, пара {html.escape(lesson)}: {html.escape(subject)}")
-    else:
-        lines.append(f"Для {html.escape(GROUP_LABEL)} замін на завтра немає.")
-    if warning:
-        lines += ["", f"⚠️ {html.escape(warning)}"]
-    lines += ["", f'<a href="{html.escape(SOURCE_URL, quote=True)}">Джерело</a>']
+def build_day_lines(target, rows):
+    """Permanent schedule for the day with the changes merged in."""
+    base = {k: list(v) for k, v in SCHEDULE.get(target.weekday(), {}).items()}
+    changed, extra = set(), []
+    for _section, group, lesson, subject in rows:
+        key = lesson.strip()
+        if key not in {"1", "2", "3", "4"}:
+            extra.append(f"• {html.escape(group)}, пара {html.escape(lesson)}: {html.escape(subject)}")
+            continue
+        cur = base.setdefault(key, [None, None])
+        for s in target_subs(group):
+            cur[s - 1] = subject
+            changed.add((key, s))
+
+    def fmt(key, s, text):
+        return html.escape(text) + ("*" if (key, s) in changed else "")
+
+    lines = []
+    note = DAY_NOTES.get(target.weekday())
+    for key in sorted(base):
+        a, b = base[key]
+        if a is None and b is None:
+            continue
+        same_changed = ((key, 1) in changed) == ((key, 2) in changed)
+        if a == b and same_changed:
+            lines.append(f"{key}. {fmt(key, 1, a)}")
+        else:
+            parts = []
+            if a is not None:
+                parts.append(f"{fmt(key, 1, a)} <i>({html.escape(GROUP_LABEL)}(1))</i>")
+            if b is not None:
+                parts.append(f"{fmt(key, 2, b)} <i>({html.escape(GROUP_LABEL)}(2))</i>")
+            lines.append(f"{key}. " + "; ".join(parts))
+        if note and note[0] == key:
+            lines.append(f"🔔 {html.escape(note[1])}")
+    if not lines:
+        lines.append("Занять немає.")
+    return lines, bool(changed), extra
+
+
+def saturday_lines(rows):
+    """Saturday: no permanent schedule, only the changes from the site."""
+    lines = []
+    current_section = None
+    for section, group, lesson, subject in rows:
+        if section and section != current_section:
+            if current_section is not None:
+                lines.append("")
+            current_section = section
+            lines.append(f"<b>{html.escape(section)}</b>")
+        lines.append(f"• <b>{html.escape(group)}</b>, пара {html.escape(lesson)}: {html.escape(subject)}")
+    return lines
+
+
+def split_message(lines):
     text = "\n".join(lines)
-    # Keep comfortably below Telegram's message limit.
-    if len(text) <= 3900:
+    if len(text) <= 3900:  # keep comfortably below Telegram's limit
         return [text]
     chunks, current = [], []
     for line in lines:
         if sum(len(x) + 1 for x in current) + len(line) > 3700 and current:
             chunks.append("\n".join(current))
-            current = ["<b>Зміни до розкладу, продовження</b>"]
+            current = ["<b>Розклад, продовження</b>"]
         current.append(line)
     if current:
         chunks.append("\n".join(current))
     return chunks
+
+
+def make_messages(target, rows, warning="", is_update=False):
+    date_line = f"{target.strftime('%d.%m.%Y')}, {WEEKDAYS[target.weekday()]}"
+    source = f'<a href="{html.escape(SOURCE_URL, quote=True)}">Джерело</a>'
+
+    if target.weekday() == SATURDAY:
+        title = "Нові зміни до розкладу на завтра" if is_update else "Зміни до розкладу на завтра"
+        lines = [f"<b>{title}</b>", date_line, ""]
+        if rows:
+            lines += saturday_lines(rows)
+        else:
+            lines.append(f"Для {html.escape(GROUP_LABEL)} замін на суботу немає.")
+        if warning:
+            lines += ["", f"⚠️ {html.escape(warning)}"]
+        lines += ["", source]
+        return split_message(lines)
+
+    title = "Оновлений розклад" if is_update else "Розклад"
+    lines = [f"<b>{title} на завтра</b>", date_line, ""]
+    day_lines, has_changes, extra = build_day_lines(target, rows)
+    lines += day_lines
+    if extra:
+        lines += ["", "<b>Інші зміни:</b>", *extra]
+    if has_changes:
+        lines += ["", "* — заміна"]
+    elif not extra:
+        lines += ["", f"Замін для {html.escape(GROUP_LABEL)} немає."]
+    if warning:
+        lines += ["", f"⚠️ {html.escape(warning)}"]
+    lines += ["", source]
+    return split_message(lines)
 
 
 def _connect():
@@ -277,7 +399,7 @@ async def send_messages(messages):
 
 async def send_daily(force=False):
     today = datetime.now(TZ).date()
-    target = today + timedelta(days=1)  # the bot reports changes for TOMORROW
+    target = today + timedelta(days=1)  # the bot reports for TOMORROW
     if target.weekday() == 6 and not force:  # tomorrow is Sunday -> no classes
         log.info("Tomorrow (%s) is Sunday, skipping", target)
         return
@@ -290,14 +412,14 @@ async def send_daily(force=False):
     log.info("Dates on page: %s; target %s; rows for %s: %d; warning: %s",
              sorted(d.isoformat() for d in dates), target, TARGET_GROUP, len(rows), warning or "-")
     await send_messages(make_messages(target, rows, warning))
-    if not force:  # a RUN_NOW test must not block the real 18:00 post
+    if not force:  # a RUN_NOW test must not block the real post
         mark_sent(day)
         remember_rows(target.isoformat(), rows)
     log.info("Posted for %s (%d changes)", target, len(rows))
 
 
 async def send_update(force=False):
-    """Evening re-check: post ONLY changes that were not in earlier posts. Silent if nothing new."""
+    """Evening re-check: post only if there are changes not seen in earlier posts. Silent otherwise."""
     today = datetime.now(TZ).date()
     target = today + timedelta(days=1)
     if target.weekday() == 6 and not force:  # tomorrow is Sunday -> no classes
@@ -313,10 +435,31 @@ async def send_update(force=False):
     if not new_rows:
         log.info("Update check: no new changes for %s", target)
         return
-    await send_messages(make_messages(target, new_rows, is_update=True))
+    # Mon-Fri: show the full day with all changes merged. Saturday: only the new changes.
+    shown = new_rows if target.weekday() == SATURDAY else rows
+    await send_messages(make_messages(target, shown, is_update=True))
     if not force:
         remember_rows(target.isoformat(), new_rows)
     log.info("Update posted for %s (%d new changes)", target, len(new_rows))
+
+
+async def poll_commands():
+    """Answer /start with 'Привіт'."""
+    offset = None
+    async with Bot(BOT_TOKEN) as bot:
+        while True:
+            try:
+                updates = await bot.get_updates(offset=offset, timeout=30, allowed_updates=["message"])
+                for u in updates:
+                    offset = u.update_id + 1
+                    m = u.message
+                    if m and m.text and m.text.split()[0].split("@")[0] == "/start":
+                        await m.reply_text("Привіт")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Polling error: %s", exc)
+                await asyncio.sleep(5)
 
 
 class _Health(BaseHTTPRequestHandler):
@@ -350,8 +493,9 @@ async def main():
     scheduler.add_job(send_daily, "cron", hour=17, minute=0, id="daily-schedule", misfire_grace_time=3600)
     scheduler.add_job(send_update, "cron", hour=19, minute=0, id="evening-update", misfire_grace_time=3600)
     scheduler.start()
+    polling_task = asyncio.create_task(poll_commands())
     log.info("Running; daily post at 17:00 and update check at 19:00 %s", TZ.key)
-    await asyncio.Event().wait()
+    await polling_task
 
 
 if __name__ == "__main__":
