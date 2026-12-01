@@ -70,6 +70,31 @@ SCHEDULE = {
 DAY_NOTES = {2: ("3", "Виховна година 13:00–13:30")}
 WEEKDAYS = ["понеділок", "вівторок", "середа", "четвер", "пʼятниця", "субота", "неділя"]
 
+TIME_TEXT = """<b>Розклад дзвінків</b>
+
+І пара 08:30 – 09:50
+ІІ пара 10:00 – 11:20
+ІІІ пара 11:30 – 12:50
+ІV пара 13:00 – 14:20
+V пара 14:30 – 15:50
+VІ пара 16:00 – 17:20
+VІІ пара 17:30 – 18:50
+VІІІ пара 19:00 – 20:20"""
+
+SAT_TEXT = """<b>РЕГЛАМЕНТ ЗАНЯТЬ НА СУБОТУ</b>
+
+<b>І зміна</b>
+І пара 08:00 – 09:00
+ІІ пара 09:10 – 10:10
+ІІІ пара 10:20 – 11:20
+ІV пара 11:30 – 12:30
+
+<b>ІІ зміна</b>
+V пара 12:40 – 13:40
+VІ пара 13:50 – 14:50
+VІІ пара 15:00 – 16:00
+VІІІ пара 16:10 – 17:10"""
+
 MONTHS = {
     "січня": 1, "лютого": 2, "березня": 3, "квітня": 4, "травня": 5, "червня": 6,
     "липня": 7, "серпня": 8, "вересня": 9, "жовтня": 10, "листопада": 11, "грудня": 12,
@@ -391,10 +416,11 @@ def remember_rows(target, rows):
         )
 
 
-async def send_messages(messages):
+async def send_messages(messages, chat_id=None):
     async with Bot(BOT_TOKEN) as bot:
         for message in messages:
-            await bot.send_message(chat_id=CHAT_ID, text=message, parse_mode="HTML", disable_web_page_preview=True)
+            await bot.send_message(chat_id=chat_id or CHAT_ID, text=message, parse_mode="HTML",
+                                   disable_web_page_preview=True)
 
 
 async def send_daily(force=False):
@@ -443,8 +469,25 @@ async def send_update(force=False):
     log.info("Update posted for %s (%d new changes)", target, len(new_rows))
 
 
+async def handle_zamina(chat_id):
+    """/zamina: post tomorrow's schedule with changes again, into the chat that asked."""
+    today = datetime.now(TZ).date()
+    target = today + timedelta(days=1)
+    if target.weekday() == 6:
+        await send_messages(["Завтра неділя, занять немає."], chat_id)
+        return
+    try:
+        dates, entries = await fetch_schedule(today)
+    except Exception as exc:
+        log.warning("/zamina fetch failed: %s", exc)
+        await send_messages(["⚠️ Не вдалося завантажити сайт, спробуй пізніше."], chat_id)
+        return
+    rows, warning = select_rows(dates, entries, target)
+    await send_messages(make_messages(target, rows, warning), chat_id)
+
+
 async def poll_commands():
-    """Answer /start with 'Привіт'."""
+    """Commands: /start, /zamina, /time, /sut (also work as /cmd@botname in groups)."""
     offset = None
     async with Bot(BOT_TOKEN) as bot:
         while True:
@@ -453,8 +496,17 @@ async def poll_commands():
                 for u in updates:
                     offset = u.update_id + 1
                     m = u.message
-                    if m and m.text and m.text.split()[0].split("@")[0] == "/start":
-                        await m.reply_text("Привіт")
+                    if not (m and m.text):
+                        continue
+                    cmd = m.text.split()[0].split("@")[0].lower()
+                    if cmd == "/start":
+                        await send_messages(["Привіт"], m.chat_id)
+                    elif cmd == "/zamina":
+                        await handle_zamina(m.chat_id)
+                    elif cmd == "/time":
+                        await send_messages([TIME_TEXT], m.chat_id)
+                    elif cmd == "/sut":
+                        await send_messages([SAT_TEXT], m.chat_id)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
