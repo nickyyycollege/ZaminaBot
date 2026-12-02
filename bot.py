@@ -28,6 +28,18 @@ logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(
 log = logging.getLogger("schedule-bot")
 
 SATURDAY = 5  # on Saturday there is no permanent schedule: only changes are posted
+SWITCH_HOUR = int(os.getenv("SWITCH_HOUR", "16"))  # з цієї години бот переходить на наступний день
+
+
+def get_target(now=None):
+    """До 16:00 актуальний сьогоднішній день, з 16:00 — наступний."""
+    now = now or datetime.now(TZ)
+    today = now.date()
+    return today if now.hour < SWITCH_HOUR else today + timedelta(days=1)
+
+
+def day_word(target):
+    return "сьогодні" if target == datetime.now(TZ).date() else "завтра"
 
 
 def both(t):
@@ -363,9 +375,10 @@ def split_message(lines):
 def make_messages(target, rows, warning="", is_update=False):
     date_line = f"{target.strftime('%d.%m.%Y')}, {WEEKDAYS[target.weekday()]}"
     source = f'<a href="{html.escape(SOURCE_URL, quote=True)}">Джерело</a>'
+    dw = day_word(target)
 
     if target.weekday() == SATURDAY:
-        title = "Нові зміни до розкладу на завтра" if is_update else "Зміни до розкладу на завтра"
+        title = f"Нові зміни до розкладу на {dw}" if is_update else f"Зміни до розкладу на {dw}"
         lines = [f"<b>{title}</b>", date_line, ""]
         if rows:
             lines += saturday_lines(rows)
@@ -377,7 +390,7 @@ def make_messages(target, rows, warning="", is_update=False):
         return split_message(lines)
 
     title = "Оновлений розклад" if is_update else "Розклад"
-    lines = [f"📅 <b>{title} на завтра</b>", f"<i>{date_line}</i>", ""]
+    lines = [f"📅 <b>{title} на {dw}</b>", f"<i>{date_line}</i>", ""]
     day_lines, has_changes, extra = build_day_lines(target, rows)
     lines += day_lines
     if extra:
@@ -439,9 +452,9 @@ async def send_messages(messages, chat_id=None):
 
 async def send_daily(force=False):
     today = datetime.now(TZ).date()
-    target = today + timedelta(days=1)  # the bot reports for TOMORROW
-    if target.weekday() == 6 and not force:  # tomorrow is Sunday -> no classes
-        log.info("Tomorrow (%s) is Sunday, skipping", target)
+    target = get_target()  # до 16:00 — сьогодні, з 16:00 — завтра
+    if target.weekday() == 6 and not force:  # target day is Sunday -> no classes
+        log.info("Target day (%s) is Sunday, skipping", target)
         return
     day = today.isoformat()
     if not force and already_sent(day):
@@ -461,9 +474,9 @@ async def send_daily(force=False):
 async def send_update(force=False):
     """Evening re-check: post only if there are changes not seen in earlier posts. Silent otherwise."""
     today = datetime.now(TZ).date()
-    target = today + timedelta(days=1)
-    if target.weekday() == 6 and not force:  # tomorrow is Sunday -> no classes
-        log.info("Update check: tomorrow is Sunday, skipping")
+    target = get_target()
+    if target.weekday() == 6 and not force:  # target day is Sunday -> no classes
+        log.info("Update check: target day is Sunday, skipping")
         return
     dates, entries = await fetch_schedule(today)
     if target not in dates:
@@ -484,11 +497,11 @@ async def send_update(force=False):
 
 
 async def handle_zamina(chat_id):
-    """/zamina: post tomorrow's schedule with changes again, into the chat that asked."""
+    """/zamina: schedule with changes for the current target day (switches at SWITCH_HOUR)."""
     today = datetime.now(TZ).date()
-    target = today + timedelta(days=1)
+    target = get_target()
     if target.weekday() == 6:
-        await send_messages(["Завтра неділя, занять немає."], chat_id)
+        await send_messages([f"На {day_word(target)} неділя, занять немає."], chat_id)
         return
     try:
         dates, entries = await fetch_schedule(today)
@@ -560,7 +573,8 @@ async def main():
     scheduler.add_job(send_update, "cron", hour=19, minute=0, id="evening-update", misfire_grace_time=3600)
     scheduler.start()
     polling_task = asyncio.create_task(poll_commands())
-    log.info("Running; daily post at 17:00 and update check at 19:00 %s", TZ.key)
+    log.info("Running; daily post at 17:00 and update check at 19:00 %s (day switch at %02d:00)",
+             TZ.key, SWITCH_HOUR)
     await polling_task
 
 
